@@ -69,6 +69,7 @@ from .const import (
     SAT_GUARD_MAX_SLOPE,               # <<< NEW
     SAT_GUARD_MIN_GAP,                 # <<< NEW
     SAT_GUARD_GRACE_MINUTES,           # <<< NEW
+    SAT_GUARD_RELEASE_VOTES,           # <<< NEW
 )
 
 STORAGE_KEY = f"{DOMAIN}_storage"
@@ -270,6 +271,10 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         )
         self._sat_history: list[tuple[datetime, float]] = []
         self._sat_frozen_offset: float | None = None
+        # <<< NEW: consecutive non-stall votes before a freeze is released.
+        # Prevents freeze/release flip-flop when the slope oscillates right
+        # at the stall border (observed: 30-second freeze/release cycles).
+        self._sat_release_votes: int = 0
         # <<< NEW: No stall verdict until the actuator/radiator warm-up has
         # had a fair chance to reach the external sensor (UTC-based).
         self._sat_grace_until: datetime | None = None
@@ -872,20 +877,46 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         stalled = abs(slope) < SAT_GUARD_MAX_SLOPE
         near_target = gap <= SAT_GUARD_MIN_GAP
 
-        if stalled and not near_target and self.data.hvac_action == "heating":
-            if self._sat_frozen_offset is None:
+        if self._sat_frozen_offset is None:
+            if stalled and not near_target and self.data.hvac_action == "heating":
                 self._sat_frozen_offset = self.data.offset
+                self._sat_release_votes = 0
                 _LOGGER.info(
                     "[%s] Saturation suspected: no movement (%.2f°C/h over %.0f min) "
                     "with %.2f°C to target -> freezing offset at %.2f",
                     self.room_name, slope, span_hrs * 60, gap, self._sat_frozen_offset,
                 )
-        elif self._sat_frozen_offset is not None:
-            _LOGGER.info(
-                "[%s] Sat-Guard released: slope %.2f°C/h, gap %.2f°C, action %s",
-                self.room_name, slope, gap, self.data.hvac_action,
-            )
-            self._sat_frozen_offset = None
+        else:
+            if near_target or self.data.hvac_action != "heating":
+                # HARD release: the freeze can no longer serve any purpose
+                # (target within reach, or heating phase over).
+                _LOGGER.info(
+                    "[%s] Sat-Guard released (hard): slope %.2f°C/h, gap %.2f°C, action %s",
+                    self.room_name, slope, gap, self.data.hvac_action,
+                )
+                self._sat_frozen_offset = None
+                self._sat_release_votes = 0
+            elif not stalled:
+                # SOFT release candidate: brief slope noise at the stall
+                # border must not flip the freeze on and off. Require
+                # SAT_GUARD_RELEASE_VOTES consecutive moving cycles first.
+                self._sat_release_votes += 1
+                if self._sat_release_votes >= SAT_GUARD_RELEASE_VOTES:
+                    _LOGGER.info(
+                        "[%s] Sat-Guard released: slope %.2f°C/h, gap %.2f°C, action %s",
+                        self.room_name, slope, gap, self.data.hvac_action,
+                    )
+                    self._sat_frozen_offset = None
+                    self._sat_release_votes = 0
+                else:
+                    _LOGGER.debug(
+                        "[%s] Sat-Guard: movement vote %d/%d",
+                        self.room_name, self._sat_release_votes, SAT_GUARD_RELEASE_VOTES,
+                    )
+            else:
+                # Stall persisted (or returned) before reaching the vote
+                # threshold -> keep holding, restart the count.
+                self._sat_release_votes = 0
 
         if self._sat_frozen_offset is not None:
             # Freeze = do not let the offset sink any further (the direction
