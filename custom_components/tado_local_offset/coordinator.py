@@ -242,6 +242,12 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         self._cooling_cycle_learned: bool = False   # <<< NEW: Latch for cooling learning
         self._heating_start_time: datetime | None = None
         self._heating_start_temp: float | None = None
+        # <<< NEW (beta14): first-target-crossing tracker for the phase-end
+        # completion. Clip anchor: measure anchor -> crossing, never anchor ->
+        # window end (excludes hold periods and SpeedComfort overshoot tails
+        # so phase-end samples stay in the same class as regular completions).
+        self._heating_target_crossed_at: datetime | None = None
+        self._heating_target_crossed_temp: float | None = None
         self._cooling_start_time: datetime | None = None
         self._cooling_start_temp: float | None = None
         self._heating_external_start_temp: float | None = None 
@@ -335,6 +341,21 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         
         return self._kalman_x
 
+    def _fmt_outside_temp(self) -> str:
+        """Outdoor temperature for log correlation ('n/a' if unavailable)."""
+        sensor = (
+            self.entry.options.get(CONF_OUTSIDE_TEMP_SENSOR)
+            or self.entry.data.get(CONF_OUTSIDE_TEMP_SENSOR)
+        )
+        if sensor:
+            st = self.hass.states.get(sensor)
+            if st and st.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                try:
+                    return f"{float(st.state):.1f}"
+                except (ValueError, TypeError):
+                    pass
+        return "n/a"
+        
     async def async_get_weather_correction_factor(self, target_minutes: float) -> float:
         """Correction factor from the weather forecast for the preheating phase.
 
@@ -489,6 +510,25 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                 #    leave the anchors in place (phase continues).
                 self._heating_start_time = None
                 self._heating_start_temp = None
+                # <<< NEW: a stale crossing must never pair with fresh anchors
+                self._heating_target_crossed_at = None
+                self._heating_target_crossed_temp = None
+            
+            # <<< NEW (beta14, B4): record WHEN the room first crosses the preheat
+            # target. Deliberately NOT gated on hvac_action == "heating":
+            # in mild nights Tado's own sensor is satisfied early and the room
+            # reaches target on radiator/thermal aftermath while idle.
+            if (
+                self.data.is_preheating
+                and not self._cycle_learned
+                and self._heating_start_temp is not None
+                and self._heating_target_crossed_at is None
+                and self.data.external_temp is not None
+                and self.data.target_temperature > 0
+                and self.data.external_temp >= self.data.target_temperature - 0.1
+            ):
+                self._heating_target_crossed_at = dt_util.utcnow()
+                self._heating_target_crossed_temp = self.data.external_temp
 
             # --- Live Cooling Learning (mirror image of Heating) ---
             # Cooling phases are learnt only without active heating, with the
@@ -600,15 +640,21 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                         )
                         # --- Diagnostics: Making Unmeasured Bursts Visible ---
                         if self._preheat_latched and not self._cycle_learned:
-                            _dur = 0.0
-                            _delta = 0.0
-                            if self._heating_start_time is not None:
-                                _dur = (dt_util.utcnow() - self._heating_start_time).total_seconds() / 3600
-                                _delta = (self.data.external_temp or 0.0) - (self._heating_start_temp or 0.0)
-                            _LOGGER.debug(
-                                "Pre-heat burst ended unmeasured: %.2f h, \u0394%.2f\u00b0C, reason: window_end",
-                                _dur, _delta,
-                            )
+                            # <<< NEW: last-chance learning. If the room did
+                            # cross the target before window end, commit a
+                            # clipped phase-end sample; only if even that
+                            # fails, report the burst as unmeasured.
+                            self._calculate_phase_end_heating_rate()
+                            if not self._cycle_learned:
+                                _dur = 0.0
+                                _delta = 0.0
+                                if self._heating_start_time is not None:
+                                    _dur = (dt_util.utcnow() - self._heating_start_time).total_seconds() / 3600
+                                    _delta = (self.data.external_temp or 0.0) - (self._heating_start_temp or 0.0)
+                                _LOGGER.debug(
+                                    "Pre-heat burst ended unmeasured: %.2f h, \u0394%.2f\u00b0C, reason: window_end",
+                                    _dur, _delta,
+                                )
                         _LOGGER.info("[%s] Pre-heat window ended. Resetting order to None.", self.room_name)
                         self.data.is_preheating = False
                         self._preheat_latched = False
@@ -683,6 +729,8 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                                 self._heating_start_time = None      # Fresh Anchoring at Heat Onset
                                 self._heating_start_temp = None
                                 # <<< NEW: fresh burst bookkeeping per phase
+                                self._heating_target_crossed_at = None
+                                self._heating_target_crossed_temp = None
                                 self._outlier_burst_active = False
                                 self._outlier_peak = 0.0
                                 self._outlier_started = None
@@ -730,21 +778,35 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         # Initial synchronization at startup
         if self._last_sent_compensated_target is None:
             if abs(self.data.desired_temp - tado_target) > 0.1:
-                self.data.desired_temp = round(tado_target - self.data.offset, 1)
+                # Same inverse-compensation formula as the adoption branch
+                # (sign + clamp). The old '-' variant inflated desired by
+                # ~|offset| after EVERY restart: during preheat phases CASE L
+                # masked it within one cycle, but in eco/idle windows the
+                # slightly-too-high desired was actually sent (rounding made
+                # it look benign in the logs).
+                self.data.desired_temp = max(
+                    MIN_TEMP, min(MAX_TEMP, round(tado_target + self.data.offset, 1))
+                )
             return False
 
         # Detection of an external change (threshold value 0.4°C)
         if abs(tado_target - self._last_sent_compensated_target) > 0.4:
-            # IMPORTANT: Subtract the offset to obtain the true new target value.
-            new_desired = round(tado_target - self.data.offset, 1)
-            
+            # Inverse of the compensation: compensated = desired - offset
+            # => desired = tado_target + offset. (The old '-' inverted the
+            # offset sign, inflating desired by 2x|offset| on every adoption;
+            # live case 02.12.: tado 23.0, offset -2.4 -> 25.4 instead of ~20.6.)
+            new_desired = max(MIN_TEMP, min(MAX_TEMP, round(tado_target + self.data.offset, 1)))
+
             _LOGGER.info(
                 "External change for %s: Tado target=%.1f°C -> New target: %.1f°C",
                 self.room_name, tado_target, new_desired
             )
-            
+
             self.data.desired_temp = new_desired
-            self._last_sent_compensated_target = None 
+            # <<< NEW: keep the bookkeeping anchored at what Tado reports,
+            # NOT None. Setting None re-armed the 0.1-threshold initial-sync
+            # branch and allowed chained adoptions (runaway amplifier).
+            self._last_sent_compensated_target = tado_target
             return True
 
         return False
@@ -1259,14 +1321,79 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
 
         _LOGGER.info(
             "[%s] Heating cycle completed. Rate: %.2f°C/h (avg of %d cycles: %.2f°C/h), "
-            "started at %.1f°C, ignition DeltaT: %.2f°C",
+            "started at %.1f°C, ignition DeltaT: %.2f°C, out: %s",
+            self.room_name, instant_rate,
+            len(self.data.heating_history), self.data.heating_rate,
+            self._heating_start_temp,
+            (self.data.target_temperature or 0.0) - (self._heating_start_temp or 0.0),  self._fmt_outside_temp(),
+        )
+        return instant_rate
+
+    def _calculate_phase_end_heating_rate(self) -> float | None:
+        """Fallback learning when the valve closed before the regular completion.
+
+        Mild nights (observed 3x on Jay): Tado's own sensor is satisfied early,
+        hvac_action leaves "heating" and the normal completion path never fires,
+        yet the room reaches target via radiator/fan aftermath. Called once from
+        CASE A (window end). Measures anchor -> FIRST TARGET CROSSING (clip):
+        the hold period after crossing and the SpeedComfort overshoot tail are
+        excluded, keeping the sample in the same class as regular completions.
+        All regular quality gates apply (duration, delta, min/max rate).
+        """
+        if self._cycle_learned:
+            return None
+        if (
+            self._heating_start_time is None
+            or self._heating_start_temp is None
+            or self._heating_target_crossed_at is None
+            or self._heating_target_crossed_temp is None
+        ):
+            return None
+
+        duration_hrs = (
+            self._heating_target_crossed_at - self._heating_start_time
+        ).total_seconds() / 3600
+        temp_diff = self._heating_target_crossed_temp - self._heating_start_temp
+        instant_rate = temp_diff / duration_hrs if duration_hrs > 0 else 0.0
+
+        # Same quality gates as the regular completion (steps 2 + 3);
+        # single-shot -> no burst bookkeeping needed here.
+        if duration_hrs < 0.25 or temp_diff < 0.2 or instant_rate < 0.4:
+            _LOGGER.debug(
+                "[%s] Phase-end sample ignored - Duration: %.2fh, Delta: %.2f°C, "
+                "Rate: %.2f°C/h (thresholds not met)",
+                self.room_name, duration_hrs, temp_diff, instant_rate,
+            )
+            return None
+        if instant_rate > MAX_HEATING_RATE:
+            _LOGGER.debug(
+                "[%s] Phase-end sample ignored - rate %.2f°C/h exceeds cap %.1f",
+                self.room_name, instant_rate, MAX_HEATING_RATE,
+            )
+            return None
+
+        # Commit — deliberately duplicated from _calculate_instant_heating_rate
+        # (step 4) instead of refactoring the verified hot path. Keep both
+        # blocks in sync when editing!
+        self._cycle_learned = True
+        self.data.heating_history.append(instant_rate)
+        if len(self.data.heating_history) > self.max_heating_cycles:
+            self.data.heating_history.pop(0)
+        self.data.heating_rate = sum(self.data.heating_history) / len(self.data.heating_history)
+        self.hass.async_create_task(self._async_save_data())
+
+        _LOGGER.info(
+            "[%s] Heating cycle completed (phase-end): Rate: %.2f°C/h "
+            "(avg of %d cycles: %.2f°C/h), started at %.1f°C, "
+            "ignition DeltaT: %.2f°C, out: %s",
             self.room_name, instant_rate,
             len(self.data.heating_history), self.data.heating_rate,
             self._heating_start_temp,
             (self.data.target_temperature or 0.0) - (self._heating_start_temp or 0.0),
+            self._fmt_outside_temp(),
         )
         return instant_rate
-
+        
     @staticmethod
     def _trimmed_mean(values: list) -> float:
         """Robust average for learned rate histories (cooling).
