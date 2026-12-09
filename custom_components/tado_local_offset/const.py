@@ -118,4 +118,4 @@ STORAGE_VERSION: Final = 1
 # Device info
 MANUFACTURER: Final = "Tado Local Offset"
 MODEL: Final = "Virtual Thermostat"
-VERSION: Final = "2026.11.2-beta14"
+VERSION: Final = "2026.11.2-beta15"

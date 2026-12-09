@@ -86,6 +86,12 @@ WEATHER_CACHE_TTL_SECONDS = 1800  # Forecast no more than 30 minutes old
 WEATHER_CACHE_LOCK = asyncio.Lock()
 # =========================================================
 
+# <<< NEW (beta15, C): Order-gated anchor fallback. "Jay" (HomeKit bridge)
+# intermittently never reports hvac_action="heating" while the room is
+# physically rising (verified 09.12.: 33 rows idle at ~1.25°C/h). Rise must
+# exceed the learned cooling drift by this margin to count as real heating.
+FALLBACK_RISE_THRESHOLD = 0.20   # °C/h above cooling_rate
+
 async def async_get_hourly_forecast_cached(
     hass: HomeAssistant, weather_entity: str
 ) -> list[dict[str, Any]] | None:
@@ -239,6 +245,11 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         self._outlier_peak: float = 0.0
         self._outlier_started: datetime | None = None
         self._outlier_count: int = 0
+        # <<< NEW (beta15, C): order-gated anchor fallback — rise-tracking frame.
+        # Arms while a compensated preheat order is latched and no anchor
+        # exists yet; reset alongside the anchors on every discard path.
+        self._rise_tracking_start: datetime | None = None
+        self._rise_tracking_temp: float | None = None
         self._cooling_cycle_learned: bool = False   # <<< NEW: Latch for cooling learning
         self._heating_start_time: datetime | None = None
         self._heating_start_temp: float | None = None
@@ -504,6 +515,42 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                     )
                 elif not self._cycle_learned:
                     self._calculate_instant_heating_rate(self.data.external_temp)
+                # <<< NEW (beta15, C): normal path owns the anchor -> drop any
+                # half-built rise frame so it can never pair with it later.
+                self._rise_tracking_start = None
+                self._rise_tracking_temp = None
+
+            # <<< NEW (beta15, C): order-gated anchor fallback. The HomeKit
+            # bridge on "Jay" intermittently never flips hvac_action to
+            # "heating" although the room rises (09.12.: 33 rows idle at
+            # ~1.25°C/h -> no anchor, no learning start, phase-end mute).
+            # While a compensated preheat order is live, track the external
+            # rise; if it clearly outpaces the learned cooling drift, adopt
+            # the rise frame AS the anchor — retrospectively, so the rate
+            # measures from where the rise began, not from detection time.
+            elif self.data.is_preheating and self._heating_start_time is None:
+                now_utc = dt_util.utcnow()
+                if self._rise_tracking_start is None:
+                    self._rise_tracking_start = now_utc
+                    self._rise_tracking_temp = self.data.external_temp
+                else:
+                    _rise_h = (now_utc - self._rise_tracking_start).total_seconds() / 3600.0
+                    _rise_rate = (
+                        (self.data.external_temp - self._rise_tracking_temp) / _rise_h
+                        if self.data.external_temp is not None
+                        else 0.0
+                    )
+                    if (
+                        _rise_h >= 0.25
+                        and _rise_rate >= (self.data.cooling_rate or 0.0) + FALLBACK_RISE_THRESHOLD
+                    ):
+                        self._heating_start_time = self._rise_tracking_start
+                        self._heating_start_temp = self._rise_tracking_temp
+                        _LOGGER.info(
+                            "[%s] Heating cycle learning started at %.2f°C (External, "
+                            "fallback: no hvac 'heating' report)",
+                            self.room_name, self._rise_tracking_temp,
+                        )
             elif not self.data.is_preheating:
                 # Preheat phase completed (CASE A/C, order consumed, window)
                 # -> Discard anchor. Short modulation pauses WITH is_preheating
@@ -513,6 +560,9 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                 # <<< NEW: a stale crossing must never pair with fresh anchors
                 self._heating_target_crossed_at = None
                 self._heating_target_crossed_temp = None
+                # <<< NEW (beta15, C): discard the rise frame with the anchors
+                self._rise_tracking_start = None
+                self._rise_tracking_temp = None
             
             # <<< NEW (beta14, B4): record WHEN the room first crosses the preheat
             # target. Deliberately NOT gated on hvac_action == "heating":
@@ -731,6 +781,9 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                                 # <<< NEW: fresh burst bookkeeping per phase
                                 self._heating_target_crossed_at = None
                                 self._heating_target_crossed_temp = None
+                                # <<< NEW (beta15, C): fresh rise frame per phase
+                                self._rise_tracking_start = None
+                                self._rise_tracking_temp = None
                                 self._outlier_burst_active = False
                                 self._outlier_peak = 0.0
                                 self._outlier_started = None
@@ -1202,6 +1255,9 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         self.data.heating_rate = DEFAULT_HEATING_RATE
         self._heating_start_time = None
         self._heating_start_temp = None
+        # <<< NEW (beta15, C): reset the fallback rise frame too
+        self._rise_tracking_start = None
+        self._rise_tracking_temp = None
         self.data.cooling_history.clear()
         self.data.cooling_rate = DEFAULT_COOLING_RATE
         self._cooling_start_time = None
