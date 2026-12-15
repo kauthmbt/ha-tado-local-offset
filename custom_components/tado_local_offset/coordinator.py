@@ -678,7 +678,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                             (self.data.target_temperature or 0.0) - (self.data.external_temp or 0.0),
                         )
                         _LOGGER.info(
-                            "PREHEAT-RESULT [%s]: %s (temp %.2f vs target %.1f, missed by %.2f%s, "
+                            "PREHEAT-RESULT [%s]: %s (temp %.2f vs target %.1f, missed by %.1f%s, "
                             "ignited: %s)",
                             self.room_name,
                             "reached" if _reached else "window_expired",
@@ -1206,7 +1206,13 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             force_send_due_to_target_reached = True
         else:
             raw_target = self.data.desired_temp - self.data.offset
-            compensated_target = round(raw_target * 2) / 2
+            # <<< NEW (beta16, 1): 0.1° raster instead of 0.5. The Tado/HomeKit
+            # chain verifiably accepts 0.1 setpoints (verified 16.12.: echo of
+            # 22.1/22.2 exact). The old *2/2 rounding swallowed sub-0.5 target
+            # fine-tuning (21.2 order landed in the same bucket as 21.0 when
+            # raw sat below the .25 border) and had a banker's-rounding edge
+            # at exact .25 boundaries (22.25 -> 22.0).
+            compensated_target = round(raw_target, 1)
             force_send_due_to_target_reached = False
             
             _LOGGER.debug("[%s] Heating active. Target: %.1f, Offset: %.1f -> Compensated: %.1f",
@@ -1289,6 +1295,31 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         if not enabled:
             self._sat_frozen_offset = None
 
+    def _commit_heating_sample(self, rate: float, tag: str, ignition_deltat: float, outside: str) -> None:
+        """Commits ONE learning sample to the heating history.
+        Shared by _calculate_instant_heating_rate (tag='')
+        and _calculate_phase_end_heating_rate (tag=' (phase-end)').
+        Consolidates the commit blocks that were deliberately
+        duplicated since beta14 ('Keep both blocks in sync!').
+        Log format: unified on the instant variant (terminated with '.');
+        the old phase-end variant used ':' — grep on 'phase-end' still matches.
+        """
+        self._cycle_learned = True
+        self.data.heating_history.append(rate)
+        if len(self.data.heating_history) > self.max_heating_cycles:
+            self.data.heating_history.pop(0)
+        self.data.heating_rate = sum(self.data.heating_history) / len(self.data.heating_history)
+        self.hass.async_create_task(self._async_save_data())
+        _LOGGER.info(
+            "[%s] Heating cycle completed%s. Rate: %.2f°C/h (avg of %d cycles: %.2f°C/h), "
+            "started at %.1f°C, ignition DeltaT: %.2f°C, out: %s",
+            self.room_name, tag, rate,
+            len(self.data.heating_history), self.data.heating_rate,
+            self._heating_start_temp,
+            ignition_deltat,
+            outside,
+        )
+
     def _calculate_instant_heating_rate(self, current_external_temp: float) -> float | None:
         """Measure the heating rates ONLY in the preheat mode (one sample per phase)."""
         # Gate: Learn only during the active preheat phase
@@ -1325,7 +1356,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
 
         # 2. FILTER (to prevent too small/wrong numbers)
         if duration_hrs < 0.25 or temp_diff < 0.2 or instant_rate < 0.4:
-            _LOGGER.debug(
+            _LOGGER.info(
                 "[%s] Cycle ignored - Duration: %.2fh, Delta: %.2f°C, Rate: %.2f°C/h (Thresholds not met)", 
                 self.room_name, duration_hrs, temp_diff, instant_rate
             )
@@ -1366,22 +1397,12 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             self._outlier_started = None
             self._outlier_count = 0
 
-        # 4. SAVE DATA (just one time!)
-        self._cycle_learned = True
-        self.data.heating_history.append(instant_rate)
-        if len(self.data.heating_history) > self.max_heating_cycles:
-            self.data.heating_history.pop(0)
-
-        self.data.heating_rate = sum(self.data.heating_history) / len(self.data.heating_history)
-        self.hass.async_create_task(self._async_save_data())
-
-        _LOGGER.info(
-            "[%s] Heating cycle completed. Rate: %.2f°C/h (avg of %d cycles: %.2f°C/h), "
-            "started at %.1f°C, ignition DeltaT: %.2f°C, out: %s",
-            self.room_name, instant_rate,
-            len(self.data.heating_history), self.data.heating_rate,
-            self._heating_start_temp,
-            (self.data.target_temperature or 0.0) - (self._heating_start_temp or 0.0),  self._fmt_outside_temp(),
+        # 4. COMMIT (shared helper, formerly inline block)
+        self._commit_heating_sample(
+            instant_rate,
+            "",
+            (self.data.target_temperature or 0.0) - (self._heating_start_temp or 0.0),
+            self._fmt_outside_temp(),
         )
         return instant_rate
 
@@ -1415,7 +1436,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         # Same quality gates as the regular completion (steps 2 + 3);
         # single-shot -> no burst bookkeeping needed here.
         if duration_hrs < 0.25 or temp_diff < 0.2 or instant_rate < 0.4:
-            _LOGGER.debug(
+            _LOGGER.info(
                 "[%s] Phase-end sample ignored - Duration: %.2fh, Delta: %.2f°C, "
                 "Rate: %.2f°C/h (thresholds not met)",
                 self.room_name, duration_hrs, temp_diff, instant_rate,
@@ -1428,23 +1449,10 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             )
             return None
 
-        # Commit — deliberately duplicated from _calculate_instant_heating_rate
-        # (step 4) instead of refactoring the verified hot path. Keep both
-        # blocks in sync when editing!
-        self._cycle_learned = True
-        self.data.heating_history.append(instant_rate)
-        if len(self.data.heating_history) > self.max_heating_cycles:
-            self.data.heating_history.pop(0)
-        self.data.heating_rate = sum(self.data.heating_history) / len(self.data.heating_history)
-        self.hass.async_create_task(self._async_save_data())
-
-        _LOGGER.info(
-            "[%s] Heating cycle completed (phase-end): Rate: %.2f°C/h "
-            "(avg of %d cycles: %.2f°C/h), started at %.1f°C, "
-            "ignition DeltaT: %.2f°C, out: %s",
-            self.room_name, instant_rate,
-            len(self.data.heating_history), self.data.heating_rate,
-            self._heating_start_temp,
+        # Commit (shared helper, formerly duplicated inline block)
+        self._commit_heating_sample(
+            instant_rate,
+            " (phase-end)",
             (self.data.target_temperature or 0.0) - (self._heating_start_temp or 0.0),
             self._fmt_outside_temp(),
         )
