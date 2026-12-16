@@ -245,6 +245,14 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         self._outlier_peak: float = 0.0
         self._outlier_started: datetime | None = None
         self._outlier_count: int = 0
+        # <<< NEW (beta17): quality-gate rejects are common in mild phases
+        # (one 30 s test per cycle while the anchor exists). Promoted to
+        # INFO in beta16, which flooded the log (observed 16.12.: ~150
+        # "Cycle ignored" lines for the bathroom alone). Same pattern as
+        # the burst bookkeeping: announce once, count silently, summarize
+        # at phase end.
+        self._gate_reject_announced: bool = False
+        self._gate_reject_count: int = 0
         # <<< NEW (beta15, C): order-gated anchor fallback — rise-tracking frame.
         # Arms while a compensated preheat order is latched and no anchor
         # exists yet; reset alongside the anchors on every discard path.
@@ -677,15 +685,25 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                             0.0,
                             (self.data.target_temperature or 0.0) - (self.data.external_temp or 0.0),
                         )
+                        # <<< NEW (beta17): did the room cross the target at any
+                        # point during the phase? Separates "never reached" from
+                        # "reached, then lost" (observed 16.12., Buero: crossed
+                        # at ~06:14 with +0.2, expired at 20.8 at window end).
+                        _crossed = (
+                            self._heating_target_crossed_at.strftime("%H:%M")
+                            if self._heating_target_crossed_at is not None
+                            else "never"
+                        )
                         _LOGGER.info(
                             "PREHEAT-RESULT [%s]: %s (temp %.2f vs target %.1f, missed by %.1f%s, "
-                            "ignited: %s)",
+                            "crossed: %s, ignited: %s)",
                             self.room_name,
                             "reached" if _reached else "window_expired",
                             self.data.external_temp or 0.0,
                             self.data.target_temperature or 0.0,
                             _missed,
                             "\u00b0C" if _missed > 0 else "",
+                            _crossed,                       # <<< NEW (beta17)
                             self._preheat_ignited_at.strftime("%H:%M") if self._preheat_ignited_at else "never",
                         )
                         # --- Diagnostics: Making Unmeasured Bursts Visible ---
@@ -701,9 +719,11 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                                 if self._heating_start_time is not None:
                                     _dur = (dt_util.utcnow() - self._heating_start_time).total_seconds() / 3600
                                     _delta = (self.data.external_temp or 0.0) - (self._heating_start_temp or 0.0)
-                                _LOGGER.debug(
-                                    "Pre-heat burst ended unmeasured: %.2f h, \u0394%.2f\u00b0C, reason: window_end",
-                                    _dur, _delta,
+                                _LOGGER.info(
+                                    "[%s] Pre-heat phase ended unmeasured: %.2f h, \u0394%.2f\u00b0C, "
+                                    "%d heating samples rejected below gates, reason: window_end",
+                                    self.room_name, _dur, _delta,
+                                    self._gate_reject_count,
                                 )
                         _LOGGER.info("[%s] Pre-heat window ended. Resetting order to None.", self.room_name)
                         self.data.is_preheating = False
@@ -788,6 +808,9 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                                 self._outlier_peak = 0.0
                                 self._outlier_started = None
                                 self._outlier_count = 0
+                                # <<< NEW (beta17): fresh gate-reject bookkeeping
+                                self._gate_reject_announced = False
+                                self._gate_reject_count = 0
                                 self.hass.async_create_task(
                                     self.async_force_compensation()
                                 )
@@ -1270,6 +1293,9 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         self._cooling_start_temp = None
         self._cooling_cycle_learned = False   # <<< NEW
         self._cycle_learned = False
+        # <<< NEW (beta17): reset gate-reject bookkeeping
+        self._gate_reject_announced = False
+        self._gate_reject_count = 0
         # Persist the emptied state immediately (awaited, not as a fire-and-
         # forget task) so the old values cannot return via the next storage
         # load and the reset survives a Home Assistant restart.
@@ -1436,11 +1462,16 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         # Same quality gates as the regular completion (steps 2 + 3);
         # single-shot -> no burst bookkeeping needed here.
         if duration_hrs < 0.25 or temp_diff < 0.2 or instant_rate < 0.4:
-            _LOGGER.info(
-                "[%s] Phase-end sample ignored - Duration: %.2fh, Delta: %.2f°C, "
-                "Rate: %.2f°C/h (thresholds not met)",
-                self.room_name, duration_hrs, temp_diff, instant_rate,
-            )
+            # <<< NEW (beta17): announce once per phase, then count silently
+            self._gate_reject_count += 1
+            if not self._gate_reject_announced:
+                self._gate_reject_announced = True
+                _LOGGER.info(
+                    "[%s] Heating sample below quality gates - ignoring further "
+                    "attempts this phase (Duration: %.2fh, Delta: %.2f°C, "
+                    "Rate: %.2f°C/h)",
+                    self.room_name, duration_hrs, temp_diff, instant_rate,
+                )
             return None
         if instant_rate > MAX_HEATING_RATE:
             _LOGGER.debug(
