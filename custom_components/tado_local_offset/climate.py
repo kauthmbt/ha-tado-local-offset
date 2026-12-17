@@ -44,12 +44,12 @@ class TadoLocalOffsetClimate(CoordinatorEntity[TadoLocalOffsetCoordinator], Clim
     _attr_has_entity_name = True
     _attr_translation_key = "tado_local_offset"
     _attr_name = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_precision = 0.1  # Added to ensure correct decimal display in UI
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_precision = 0.1   # Ensures correct decimal display in UI and internal float handling
     
     # Define supported features for modern HA versions
     _attr_supported_features = (
-        ClimateEntityFeature.TARGET_TEMPERATURE 
+        ClimateEntityFeature.native_target_temperature 
         | ClimateEntityFeature.TURN_OFF 
         | ClimateEntityFeature.TURN_ON
     )
@@ -73,18 +73,17 @@ class TadoLocalOffsetClimate(CoordinatorEntity[TadoLocalOffsetCoordinator], Clim
         )
         self._attr_min_temp = MIN_TEMP
         self._attr_max_temp = MAX_TEMP
-        self._attr_target_temperature_step = 0.5
-        self._attr_precision = 0.1 # Crucial for UI and internal float handling
+        self._attr_native_target_temperature_step = 0.5
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the current external temperature."""
         if not self.coordinator.data:
             return None
         return self.coordinator.data.external_temp
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the desired target temperature."""
         if not self.coordinator.data:
             return None
