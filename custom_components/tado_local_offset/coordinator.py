@@ -690,7 +690,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                         # "reached, then lost" (observed 16.12., Buero: crossed
                         # at ~06:14 with +0.2, expired at 20.8 at window end).
                         _crossed = (
-                            self._heating_target_crossed_at.strftime("%H:%M")
+                            dt_util.as_local(self._heating_target_crossed_at).strftime("%H:%M")
                             if self._heating_target_crossed_at is not None
                             else "never"
                         )
@@ -1382,10 +1382,20 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
 
         # 2. FILTER (to prevent too small/wrong numbers)
         if duration_hrs < 0.25 or temp_diff < 0.2 or instant_rate < 0.4:
-            _LOGGER.info(
-                "[%s] Cycle ignored - Duration: %.2fh, Delta: %.2f°C, Rate: %.2f°C/h (Thresholds not met)", 
-                self.room_name, duration_hrs, temp_diff, instant_rate
-            )
+            # <<< HOTFIX (beta17): the dampening belongs HERE. This gate runs
+            # every 30 s cycle while the anchor exists and flooded the log
+            # (observed 17.12.: ~40 "Cycle ignored" lines per room, while the
+            # phase-end variant stayed silent all night). Announce once per
+            # phase, then count silently; the CASE A summary reads the count.
+            self._gate_reject_count += 1
+            if not self._gate_reject_announced:
+                self._gate_reject_announced = True
+                _LOGGER.info(
+                    "[%s] Heating sample below quality gates - ignoring further "
+                    "attempts this phase (Duration: %.2fh, Delta: %.2f°C, "
+                    "Rate: %.2f°C/h)",
+                    self.room_name, duration_hrs, temp_diff, instant_rate,
+                )
             return None
 
         # 3. SECURITY-FILTER
