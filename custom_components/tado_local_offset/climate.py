@@ -49,7 +49,7 @@ class TadoLocalOffsetClimate(CoordinatorEntity[TadoLocalOffsetCoordinator], Clim
     
     # Define supported features for modern HA versions
     _attr_supported_features = (
-        ClimateEntityFeature.native_target_temperature 
+        ClimateEntityFeature.TARGET_TEMPERATURE 
         | ClimateEntityFeature.TURN_OFF 
         | ClimateEntityFeature.TURN_ON
     )
@@ -73,7 +73,7 @@ class TadoLocalOffsetClimate(CoordinatorEntity[TadoLocalOffsetCoordinator], Clim
         )
         self._attr_min_temp = MIN_TEMP
         self._attr_max_temp = MAX_TEMP
-        self._attr_native_target_temperature_step = 0.5
+        self._attr_target_temperature_step = 0.5
 
     @property
     def native_current_temperature(self) -> float | None:
