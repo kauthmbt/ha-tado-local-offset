@@ -159,10 +159,12 @@
           "min_preheat_minutes": "Min. Vorheizzeit (Min)",
           "max_preheat_minutes": "Max. Vorheizzeit (Min)",
           "max_heating_cycles": "Max. Lernzyklen (Historie)",
-          "enable_saturation_guard": "Sättigungsschutz (Offset einfrieren)"
+          "enable_saturation_guard": "Sättigungsschutz (Offset einfrieren)",
+		  "reached_tolerance": "Reached-Toleranz (°C)"
         },
         "data_description": {
-          "enable_saturation_guard": "Friert den gelernten Offset ein, wenn der Raum nicht mehr auf weitere Sollwert-Erhöhungen reagiert (Ventil voll offen). Verhindert Überschwingen nach Ende der Sättigungsphase."
+          "enable_saturation_guard": "Friert den gelernten Offset ein, wenn der Raum nicht mehr auf weitere Sollwert-Erhöhungen reagiert (Ventil voll offen). Verhindert Überschwingen nach Ende der Sättigungsphase.",
+		  "reached_tolerance": "Bewertungs-Toleranz für das PREHEAT-RESULT (reached/missed) und das crossed:-Feld. Lediglich Bewertungsmetrik – Planer, Lernfunktion und Sendelogik bleiben unbeeinflusst. Nicht verwechseln mit der Temperatur-Toleranz unter 'Allgemeine Einstellungen'."
         }
       }
     }

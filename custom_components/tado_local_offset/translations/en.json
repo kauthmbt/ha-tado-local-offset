@@ -152,10 +152,12 @@
           "min_preheat_minutes": "Min. preheat time (min)",
           "max_preheat_minutes": "Max. preheat time (min)",
           "max_heating_cycles": "Max. learning cycles (history)",
-          "enable_saturation_guard": "Saturation guard (freeze offset)"
+          "enable_saturation_guard": "Saturation guard (freeze offset)",
+		  "reached_tolerance": "Reached tolerance (\u00b0C)"
         },
         "data_description": {
-          "enable_saturation_guard": "Freezes the learned offset when the room stops responding to further target increases (valve fully open). Prevents overshoot after the saturated phase ends."
+          "enable_saturation_guard": "Freezes the learned offset when the room stops responding to further target increases (valve fully open). Prevents overshoot after the saturated phase ends.",
+		  "reached_tolerance": "Verdict tolerance for the PREHEAT-RESULT (reached/missed) and the crossed: field. Purely a verdict metric \u2013 planner, learning and sending stay unaffected. Do not confuse with the temperature tolerance under 'General Settings'."
         }
       }
     }
