@@ -29,6 +29,14 @@ CONF_ENABLE_TEMP_DROP_DETECTION: Final = "enable_temp_drop_detection"
 CONF_TEMP_DROP_THRESHOLD: Final = "temp_drop_threshold"
 CONF_ENABLE_BATTERY_SAVER: Final = "enable_battery_saver"
 CONF_TOLERANCE: Final = "tolerance"
+# <<< NEW (beta18, 1): per-entry tolerance for the PREHEAT-RESULT reached
+# verdict and the target-crossing tracker (default 0.1, as verified since
+# beta13). Purely a verdict metric: planner, learning and sending stay
+# untouched. 
+CONF_REACHED_TOLERANCE: Final = "reached_tolerance"
+DEFAULT_REACHED_TOLERANCE: Final = 0.1
+MIN_REACHED_TOLERANCE: Final = 0.0
+MAX_REACHED_TOLERANCE: Final = 0.5
 CONF_BACKOFF_MINUTES: Final = "backoff_minutes"
 CONF_ENABLE_PREHEAT: Final = "enable_preheat"
 CONF_LEARNING_BUFFER: Final = "learning_buffer"
@@ -118,4 +126,4 @@ STORAGE_VERSION: Final = 1
 # Device info
 MANUFACTURER: Final = "Tado Local Offset"
 MODEL: Final = "Virtual Thermostat"
-VERSION: Final = "2026.11.2-beta17a"
+VERSION: Final = "2026.11.2-beta18"

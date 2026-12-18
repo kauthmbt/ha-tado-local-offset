@@ -21,7 +21,7 @@ from .const import (
     DEFAULT_MIN_PREHEAT_MINUTES, DEFAULT_TEMP_DROP_THRESHOLD, DEFAULT_TOLERANCE,
     DOMAIN, MAX_BACKOFF, MAX_TOLERANCE, MIN_BACKOFF, MIN_TOLERANCE, CONF_WINDOW_OPEN_DELAY, DEFAULT_WINDOW_OPEN_DELAY,
     CONF_MAX_HEATING_CYCLES, CONF_OUTSIDE_TEMP_SENSOR, DEFAULT_MAX_HEATING_CYCLES,
-    CONF_ENABLE_SATURATION_GUARD
+    CONF_ENABLE_SATURATION_GUARD, CONF_REACHED_TOLERANCE, DEFAULT_REACHED_TOLERANCE, MIN_REACHED_TOLERANCE, MAX_REACHED_TOLERANCE
     
 )
 
@@ -293,6 +293,9 @@ class TadoLocalOffsetOptionsFlowHandler(config_entries.OptionsFlow):
                 vol.Coerce(int), vol.Range(min=5, max=50)
             ),
             vol.Optional(CONF_ENABLE_SATURATION_GUARD, default=self.options.get(CONF_ENABLE_SATURATION_GUARD, False)): bool,
+            vol.Optional(CONF_REACHED_TOLERANCE, default=self.options.get(CONF_REACHED_TOLERANCE, DEFAULT_REACHED_TOLERANCE)): vol.All(
+                vol.Coerce(float), vol.Range(min=MIN_REACHED_TOLERANCE, max=MAX_REACHED_TOLERANCE)
+            ),
         }
 
         # Only set a default if an entity is actually stored!

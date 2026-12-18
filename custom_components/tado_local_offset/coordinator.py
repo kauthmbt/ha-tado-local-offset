@@ -46,6 +46,7 @@ from .const import (
     CONF_MAX_HEATING_CYCLES,
     CONF_WEATHER_SENSOR,
     CONF_OUTSIDE_TEMP_SENSOR,
+    CONF_REACHED_TOLERANCE,           # <<< NEW (beta18, 1)
     DEFAULT_DESIRED_TEMP,
     DEFAULT_HEATING_RATE,
     DEFAULT_MAX_HEATING_CYCLES,
@@ -227,11 +228,16 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         # Boolean Values 
         self.enable_temp_drop_detection = entry.options.get(CONF_ENABLE_TEMP_DROP_DETECTION, entry.data.get(CONF_ENABLE_TEMP_DROP_DETECTION, False))
         self.enable_preheat = entry.options.get(CONF_ENABLE_PREHEAT, entry.data.get(CONF_ENABLE_PREHEAT, False))
-        from .const import DEFAULT_TEMP_DROP_THRESHOLD, DEFAULT_TOLERANCE, DEFAULT_LEARNING_BUFFER
+        from .const import DEFAULT_TEMP_DROP_THRESHOLD, DEFAULT_TOLERANCE, DEFAULT_LEARNING_BUFFER, DEFAULT_REACHED_TOLERANCE
         
         self.temp_drop_threshold = entry.options.get(CONF_TEMP_DROP_THRESHOLD, entry.data.get(CONF_TEMP_DROP_THRESHOLD, DEFAULT_TEMP_DROP_THRESHOLD))
         self.tolerance = entry.options.get(CONF_TOLERANCE, entry.data.get(CONF_TOLERANCE, DEFAULT_TOLERANCE))
         self.learning_buffer = entry.options.get(CONF_LEARNING_BUFFER, entry.data.get(CONF_LEARNING_BUFFER, DEFAULT_LEARNING_BUFFER))
+        # <<< NEW (beta18, 1): per-entry reached tolerance for the RESULT
+        # verdict + crossing tracker (options-first, default 0.1). Bad: 0.2.
+        self.reached_tolerance = float(
+            entry.options.get(CONF_REACHED_TOLERANCE, entry.data.get(CONF_REACHED_TOLERANCE, DEFAULT_REACHED_TOLERANCE))
+        )
         # Internal state
         self._last_compensation_time: datetime | None = None
         self._last_sent_compensated_target: float | None = None
@@ -583,7 +589,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                 and self._heating_target_crossed_at is None
                 and self.data.external_temp is not None
                 and self.data.target_temperature > 0
-                and self.data.external_temp >= self.data.target_temperature - 0.1
+                and self.data.external_temp >= self.data.target_temperature - self.reached_tolerance
             ):
                 self._heating_target_crossed_at = dt_util.utcnow()
                 self._heating_target_crossed_temp = self.data.external_temp
@@ -679,7 +685,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                         # --- Log Semantics Fix: No more “target reached”
                         #     when the target is actually missed (08:00: 21.20 vs. 21.5) ---
                         _reached = self.data.external_temp is not None and (
-                            self.data.external_temp >= self.data.target_temperature - 0.1
+                            self.data.external_temp >= self.data.target_temperature - self.reached_tolerance
                         )
                         _missed = max(
                             0.0,
