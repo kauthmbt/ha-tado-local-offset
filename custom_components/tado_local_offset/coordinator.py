@@ -582,9 +582,13 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             # target. Deliberately NOT gated on hvac_action == "heating":
             # in mild nights Tado's own sensor is satisfied early and the room
             # reaches target on radiator/thermal aftermath while idle.
+            # <<< NEW (beta19, 1): no longer gated on _cycle_learned. A regular
+            # completion fires before the crossing in most nights (Bad 19.12.:
+            # commit 07:22 at ~20.55, end 20.87 -> "reached, crossed: never").
+            # Diagnostic only: phase-end learning is separately gated on
+            # "not _cycle_learned" in CASE A, so this cannot feed a sample.
             if (
                 self.data.is_preheating
-                and not self._cycle_learned
                 and self._heating_start_temp is not None
                 and self._heating_target_crossed_at is None
                 and self.data.external_temp is not None
@@ -1397,8 +1401,8 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             if not self._gate_reject_announced:
                 self._gate_reject_announced = True
                 _LOGGER.info(
-                    "[%s] Heating sample below quality gates - ignoring further "
-                    "attempts this phase (Duration: %.2fh, Delta: %.2f°C, "
+                    "[%s] Heating sample below quality gates - suppressing further "
+                    "gate reports this phase (Duration: %.2fh, Delta: %.2f°C, "
                     "Rate: %.2f°C/h)",
                     self.room_name, duration_hrs, temp_diff, instant_rate,
                 )
@@ -1483,8 +1487,8 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             if not self._gate_reject_announced:
                 self._gate_reject_announced = True
                 _LOGGER.info(
-                    "[%s] Heating sample below quality gates - ignoring further "
-                    "attempts this phase (Duration: %.2fh, Delta: %.2f°C, "
+                    "[%s] Heating sample below quality gates - suppressing further "
+                    "gate reports this phase (Duration: %.2fh, Delta: %.2f°C, "
                     "Rate: %.2f°C/h)",
                     self.room_name, duration_hrs, temp_diff, instant_rate,
                 )
