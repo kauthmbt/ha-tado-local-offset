@@ -92,6 +92,11 @@ WEATHER_CACHE_LOCK = asyncio.Lock()
 # physically rising (verified 09.12.: 33 rows idle at ~1.25°C/h). Rise must
 # exceed the learned cooling drift by this margin to count as real heating.
 FALLBACK_RISE_THRESHOLD = 0.20   # °C/h above cooling_rate
+# <<< NEW (beta20, 1): tiny negative sensor noise (e.g. -0.001) prints as
+# "-0.00" with %.2f. Cosmetic only - clamp the display value to 0.0.
+def _no_neg_zero(value: float) -> float:
+    """Return 0.0 for small negative values so %.2f never logs '-0.00'."""
+    return 0.0 if -0.005 < value < 0 else value
 
 async def async_get_hourly_forecast_cached(
     hass: HomeAssistant, weather_entity: str
@@ -712,7 +717,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                             self.data.external_temp or 0.0,
                             self.data.target_temperature or 0.0,
                             _missed,
-                            "\u00b0C" if _missed > 0 else "",
+                            "\u00b0C" if _missed >= 0.05 else "",
                             _crossed,                       # <<< NEW (beta17)
                             self._preheat_ignited_at.strftime("%H:%M") if self._preheat_ignited_at else "never",
                         )
@@ -1251,7 +1256,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             _LOGGER.debug("[%s] Heating active. Target: %.1f, Offset: %.1f -> Compensated: %.1f",
                          self.room_name, self.data.desired_temp, self.data.offset, compensated_target)
 
-        compensated_target = max(5.0, min(25.0, compensated_target))
+        compensated_target = max(MIN_TEMP, min(MAX_TEMP, compensated_target))
 
         # 3. Tolerance check
         current_tado_target = self.data.tado_target
@@ -1404,7 +1409,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                     "[%s] Heating sample below quality gates - suppressing further "
                     "gate reports this phase (Duration: %.2fh, Delta: %.2f°C, "
                     "Rate: %.2f°C/h)",
-                    self.room_name, duration_hrs, temp_diff, instant_rate,
+                    self.room_name, duration_hrs, _no_neg_zero(temp_diff), _no_neg_zero(instant_rate),
                 )
             return None
 
@@ -1490,7 +1495,7 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                     "[%s] Heating sample below quality gates - suppressing further "
                     "gate reports this phase (Duration: %.2fh, Delta: %.2f°C, "
                     "Rate: %.2f°C/h)",
-                    self.room_name, duration_hrs, temp_diff, instant_rate,
+                    self.room_name, duration_hrs, _no_neg_zero(temp_diff), _no_neg_zero(instant_rate),
                 )
             return None
         if instant_rate > MAX_HEATING_RATE:
