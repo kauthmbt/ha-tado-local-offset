@@ -713,7 +713,11 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                             "PREHEAT-RESULT [%s]: %s (temp %.2f vs target %.1f, missed by %.1f%s, "
                             "crossed: %s, ignited: %s)",
                             self.room_name,
-                            "reached" if _reached else "window_expired",
+                            (
+                                "ignored (eco order)"
+                                if (self.data.target_temperature or 0.0) < 7.0
+                                else ("reached" if _reached else "window_expired")
+                            ),                                
                             self.data.external_temp or 0.0,
                             self.data.target_temperature or 0.0,
                             _missed,
@@ -1389,11 +1393,24 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
                 (now - self._window_closed_at).total_seconds() / 60,
             )
             return None
-        duration_hrs = (now - self._heating_start_time).total_seconds() / 3600
-        
         # 1. DEFINE VARIABLES
-        temp_diff = current_external_temp - self._heating_start_temp
-        instant_rate = temp_diff / duration_hrs
+        # <<< NEW (beta21, 1): target-crossing clip - same sample class as the
+        # phase-end path. Late HomeKit "heating" reports dilute the sample with
+        # hold time (20.12. : anchor 08:05:59, crossing 08:37, completion
+        # 09:43 -> 0.80°C / 1.62h = 0.49°C/h though the room rose at ~1.55°C/h).
+        # Once the crossing is known, measure anchor -> crossing, else anchor -> now.
+        if (
+            self._heating_target_crossed_at is not None
+            and self._heating_target_crossed_temp is not None
+        ):
+            duration_hrs = (
+                self._heating_target_crossed_at - self._heating_start_time
+            ).total_seconds() / 3600
+            temp_diff = self._heating_target_crossed_temp - self._heating_start_temp
+        else:
+            duration_hrs = (now - self._heating_start_time).total_seconds() / 3600
+            temp_diff = current_external_temp - self._heating_start_temp
+        instant_rate = temp_diff / duration_hrs if duration_hrs > 0 else 0.0
 
         # 2. FILTER (to prevent too small/wrong numbers)
         if duration_hrs < 0.25 or temp_diff < 0.2 or instant_rate < 0.4:
