@@ -247,6 +247,8 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         self._last_compensation_time: datetime | None = None
         self._last_sent_compensated_target: float | None = None
         self._cycle_learned: bool = False
+        # <<< NEW (beta22, 1): announce-once latch for the heater-surface floor
+        self._target_floor_active: bool = False
         # --- Outlier-burst tracking (heating) ---
         # A burst phase can span many 30 s cycles with rates above the
         # plausibility cap. Track it once instead of logging every cycle:
@@ -1259,7 +1261,31 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
             
             _LOGGER.debug("[%s] Heating active. Target: %.1f, Offset: %.1f -> Compensated: %.1f",
                          self.room_name, self.data.desired_temp, self.data.offset, compensated_target)
-
+        # <<< NEW (beta22, 1): heater-surface floor. Since the radiator-side
+        # measurement reference (04.12.) the "offset" can be dominated by a
+        # cold radiator surface. While heating, never let the compensated
+        # target fall below the current room temperature; a target under the
+        # room cannot start heating. Eco/off (hard-braking branch) untouched.
+        if not force_send_due_to_target_reached and self.data.external_temp is not None:
+            _floor = round(self.data.external_temp, 1)
+            if compensated_target < _floor:
+                if not self._target_floor_active:
+                    self._target_floor_active = True
+                    _LOGGER.info(
+                        "[%s] Target floor active: compensated %.1f < room %.1f "
+                        "-> raised to %.1f (offset %.2f)",
+                        self.room_name, compensated_target, _floor, _floor, self.data.offset,
+                    )
+                compensated_target = _floor
+            elif self._target_floor_active:
+                self._target_floor_active = False
+                _LOGGER.info(
+                    "[%s] Target floor released: compensated %.1f >= room %.1f",
+                    self.room_name, compensated_target, _floor,
+                )
+        elif self._target_floor_active:
+            self._target_floor_active = False
+            _LOGGER.info("[%s] Target floor released (heating demand ended)", self.room_name)
         compensated_target = max(MIN_TEMP, min(MAX_TEMP, compensated_target))
 
         # 3. Tolerance check
