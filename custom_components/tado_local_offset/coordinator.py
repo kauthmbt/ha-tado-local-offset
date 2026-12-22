@@ -71,6 +71,7 @@ from .const import (
     SAT_GUARD_MIN_GAP,                 # <<< NEW
     SAT_GUARD_GRACE_MINUTES,           # <<< NEW
     SAT_GUARD_RELEASE_VOTES,           # <<< NEW
+    TARGET_FLOOR_RELEASE_MARGIN,       # <<< NEW (beta23, 1)
 )
 
 STORAGE_KEY = f"{DOMAIN}_storage"
@@ -1268,21 +1269,30 @@ class TadoLocalOffsetCoordinator(DataUpdateCoordinator[TadoLocalOffsetData]):
         # room cannot start heating. Eco/off (hard-braking branch) untouched.
         if not force_send_due_to_target_reached and self.data.external_temp is not None:
             _floor = round(self.data.external_temp, 1)
-            if compensated_target < _floor:
-                if not self._target_floor_active:
-                    self._target_floor_active = True
+            
+            # <<< NEW (beta23, 1): hysteresis on the floor latch. Release only
+            # when compensated clearly exceeds the floor (margin), otherwise
+            # hold and keep raising to _floor - symmetric release flapped at
+            # the target edge (21.12. 22:00-22:05: five pairs in five minutes).
+            if self._target_floor_active:
+                if compensated_target >= _floor + TARGET_FLOOR_RELEASE_MARGIN:
+                    self._target_floor_active = False
                     _LOGGER.info(
-                        "[%s] Target floor active: compensated %.1f < room %.1f "
-                        "-> raised to %.1f (offset %.2f)",
-                        self.room_name, compensated_target, _floor, _floor, self.data.offset,
+                        "[%s] Target floor released: compensated %.1f >= room %.1f + %.1f",
+                        self.room_name, compensated_target, _floor,
+                        TARGET_FLOOR_RELEASE_MARGIN,
                     )
-                compensated_target = _floor
-            elif self._target_floor_active:
-                self._target_floor_active = False
+                else:
+                    compensated_target = _floor
+            elif compensated_target < _floor:
+                self._target_floor_active = True
                 _LOGGER.info(
-                    "[%s] Target floor released: compensated %.1f >= room %.1f",
-                    self.room_name, compensated_target, _floor,
+                    "[%s] Target floor active: compensated %.1f < room %.1f "
+                    "-> raised to %.1f (offset %.2f)",
+                    self.room_name, compensated_target, _floor, _floor, self.data.offset,
                 )
+                compensated_target = _floor
+                
         elif self._target_floor_active:
             self._target_floor_active = False
             _LOGGER.info("[%s] Target floor released (heating demand ended)", self.room_name)
