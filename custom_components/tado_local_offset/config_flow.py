@@ -20,7 +20,8 @@ from .const import (
     DEFAULT_BACKOFF_MINUTES, DEFAULT_LEARNING_BUFFER, DEFAULT_MAX_PREHEAT_MINUTES,
     DEFAULT_MIN_PREHEAT_MINUTES, DEFAULT_TEMP_DROP_THRESHOLD, DEFAULT_TOLERANCE,
     DOMAIN, MAX_BACKOFF, MAX_TOLERANCE, MIN_BACKOFF, MIN_TOLERANCE, CONF_WINDOW_OPEN_DELAY, DEFAULT_WINDOW_OPEN_DELAY,
-    CONF_MAX_HEATING_CYCLES, CONF_OUTSIDE_TEMP_SENSOR, DEFAULT_MAX_HEATING_CYCLES
+    CONF_MAX_HEATING_CYCLES, CONF_OUTSIDE_TEMP_SENSOR, DEFAULT_MAX_HEATING_CYCLES,
+    CONF_ENABLE_SATURATION_GUARD, CONF_REACHED_TOLERANCE, DEFAULT_REACHED_TOLERANCE, MIN_REACHED_TOLERANCE, MAX_REACHED_TOLERANCE
     
 )
 
@@ -105,6 +106,95 @@ class TadoLocalOffsetConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     selector.EntitySelectorConfig(domain="weather")
                 ),
             }),
+        )
+
+    # Sensor keys that may be changed via reconfigure. The coordinator resolves
+    # solar/weather/outside sensors per-cycle from options-first -> data, so any
+    # key already present in options must be updated there as well.
+    _RECONFIGURABLE_SENSOR_KEYS = (
+        CONF_EXTERNAL_TEMP_SENSOR,
+        CONF_TADO_CLIMATE_ENTITY,
+        CONF_TADO_TEMP_SENSOR,
+        CONF_TADO_HUMIDITY_SENSOR,
+        CONF_SOLAR_SENSOR,
+        CONF_WEATHER_SENSOR,
+        CONF_OUTSIDE_TEMP_SENSOR,
+    )
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Reconfigure: change sensor entities after setup, e.g. when the
+        HomeKit thermostat or its sensors were renamed."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            # Normalize empty optional selections to None (same convention
+            # as async_step_advanced_settings)
+            for key in (
+                CONF_TADO_HUMIDITY_SENSOR,
+                CONF_SOLAR_SENSOR,
+                CONF_WEATHER_SENSOR,
+                CONF_OUTSIDE_TEMP_SENSOR,
+            ):
+                if key in user_input and not user_input[key]:
+                    user_input[key] = None
+
+            # Merge new sensor values into entry.data
+            new_data = {**entry.data, **user_input}
+
+            # Keys already present in options keep taking precedence in the
+            # coordinator -> sync them there too (drop them when cleared).
+            new_options = dict(entry.options)
+            for key in self._RECONFIGURABLE_SENSOR_KEYS:
+                if key in new_options:
+                    if user_input.get(key):
+                        new_options[key] = user_input[key]
+                    else:
+                        new_options.pop(key, None)
+
+            self.hass.config_entries.async_update_entry(
+                entry, data=new_data, options=new_options
+            )
+            # HA reloads the entry automatically after a successful
+            # reconfigure flow -> coordinator re-reads the new entity IDs.
+            return self.async_abort(reason="reconfigure_successful")
+
+        def _cur(key: str) -> Any:
+            """Current effective value: options first, then data."""
+            return entry.options.get(key, entry.data.get(key))
+
+        # Required keys always carry a value -> safe to use as default
+        schema = {
+            vol.Required(CONF_EXTERNAL_TEMP_SENSOR, default=_cur(CONF_EXTERNAL_TEMP_SENSOR)): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor", device_class="temperature")
+            ),
+            vol.Required(CONF_TADO_CLIMATE_ENTITY, default=_cur(CONF_TADO_CLIMATE_ENTITY)): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="climate")
+            ),
+            vol.Required(CONF_TADO_TEMP_SENSOR, default=_cur(CONF_TADO_TEMP_SENSOR)): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor", device_class="temperature")
+            ),
+        }
+
+        # Optional keys: only set a default if an entity is actually stored.
+        # default=None would make the frontend validate "None" as an entity ID
+        # -> "Entity None is neither a valid entity ID nor a valid UUID".
+        for key, sel_cfg in (
+            (CONF_TADO_HUMIDITY_SENSOR, selector.EntitySelectorConfig(domain="sensor", device_class="humidity")),
+            (CONF_SOLAR_SENSOR, selector.EntitySelectorConfig(domain="sensor")),
+            (CONF_WEATHER_SENSOR, selector.EntitySelectorConfig(domain="weather")),
+            (CONF_OUTSIDE_TEMP_SENSOR, selector.EntitySelectorConfig(domain="sensor", device_class="temperature")),
+        ):
+            current = _cur(key)
+            if current:
+                schema[vol.Optional(key, default=current)] = selector.EntitySelector(sel_cfg)
+            else:
+                schema[vol.Optional(key)] = selector.EntitySelector(sel_cfg)
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema(schema),
+            errors=errors,
         )
     @staticmethod
     @callback
@@ -201,6 +291,10 @@ class TadoLocalOffsetOptionsFlowHandler(config_entries.OptionsFlow):
             ),
             vol.Optional(CONF_MAX_HEATING_CYCLES, default=self.options.get(CONF_MAX_HEATING_CYCLES, DEFAULT_MAX_HEATING_CYCLES)): vol.All(
                 vol.Coerce(int), vol.Range(min=5, max=50)
+            ),
+            vol.Optional(CONF_ENABLE_SATURATION_GUARD, default=self.options.get(CONF_ENABLE_SATURATION_GUARD, False)): bool,
+            vol.Optional(CONF_REACHED_TOLERANCE, default=self.options.get(CONF_REACHED_TOLERANCE, DEFAULT_REACHED_TOLERANCE)): vol.All(
+                vol.Coerce(float), vol.Range(min=MIN_REACHED_TOLERANCE, max=MAX_REACHED_TOLERANCE)
             ),
         }
 
