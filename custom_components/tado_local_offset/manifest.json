@@ -1,12 +1,12 @@
 {
   "domain": "tado_local_offset",
   "name": "Tado Local Offset",
-  "codeowners": ["@czepter"],
+  "codeowners": ["@kauthmbt"],
   "config_flow": true,
-  "documentation": "https://github.com/czepter/ha-tado-local-offset",
+  "documentation": "https://github.com/kauthmbt/ha-tado-local-offset",
   "integration_type": "device",
   "iot_class": "local_polling",
-  "issue_tracker": "https://github.com/czepter/ha-tado-local-offset/issues",
+  "issue_tracker": "https://github.com/kauthmbt/ha-tado-local-offset/issues",
   "requirements": [],
   "version": "2026.12.1"
 }
